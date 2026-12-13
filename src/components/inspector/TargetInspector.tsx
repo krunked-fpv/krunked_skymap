@@ -4,6 +4,7 @@ import {
   Check,
   Copy,
   Navigation,
+  Plane,
   Radio,
   ShieldAlert,
   X,
@@ -94,6 +95,9 @@ export function TargetInspector() {
   const units = useSkyStore((s) => s.units);
   const followSelected = useSkyStore((s) => s.followSelected);
   const setFollowSelected = useSkyStore((s) => s.setFollowSelected);
+  const trackedFlight = useSkyStore((s) => s.trackedFlight);
+  const startTrackingFlight = useSkyStore((s) => s.startTrackingFlight);
+  const stopTrackingFlight = useSkyStore((s) => s.stopTrackingFlight);
   const selectEntity = useSkyStore((s) => s.selectEntity);
   const observer = useSkyStore((s) => s.observer);
   const radiusKm = useSkyStore((s) => s.radiusKm);
@@ -151,6 +155,12 @@ export function TargetInspector() {
     params.set('pip', skyDomePip ? '1' : '0');
     if (skyDomeZoom === 'zenith') params.set('dz', 'zenith');
     params.set('selected', entity.id);
+    if (trackedFlight && trackedFlight.id === entity.id) {
+      params.set(
+        'track',
+        trackedFlight.searchAlias || trackedFlight.callsign || trackedFlight.icaoHex
+      );
+    }
     const permalink = new URL(`#${params.toString()}`, window.location.href).toString();
 
     let ok = false;
@@ -241,6 +251,9 @@ export function TargetInspector() {
     entity.subSource !== 'adsb-uas' &&
     entity.hasOperatorLocation !== false;
 
+  const isTrackedFlight = trackedFlight?.id === entity.id;
+  const isTrackableFlight = entity.category === 'flight' || entity.category === 'military';
+
   return (
     <aside
       className={`target-inspector${isOpen ? ' is-open' : ''}`}
@@ -253,11 +266,28 @@ export function TargetInspector() {
 
       <div className="target-inspector__header">
         <div style={{ minWidth: 0 }}>
-          <h2 className="inspector-callsign tabular">{entity.callsign || entity.id}</h2>
+          <h2 className="inspector-callsign tabular">
+            {entity.callsign || entity.id}
+            {isTrackedFlight && trackedFlight?.searchAlias && (
+              <span className="inspector-alias-tag tabular">{trackedFlight.searchAlias}</span>
+            )}
+          </h2>
           <p className="inspector-subtitle">{entity.subtitle || entity.id}</p>
-          <span className="inspector-cat-badge" style={{ color: accent }}>
-            {provenanceLabel}
-          </span>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 5 }}>
+            <span className="inspector-cat-badge" style={{ color: accent }}>
+              {provenanceLabel}
+            </span>
+            {isTrackedFlight && (
+              <span
+                className={`inspector-track-badge tabular${
+                  trackedFlight?.status === 'signal-lost' ? ' is-lost' : ''
+                }`}
+                data-testid="inspector-tracked-badge"
+              >
+                {trackedFlight?.status === 'signal-lost' ? 'SIGNAL LOST' : 'PINNED TRACK'}
+              </span>
+            )}
+          </div>
         </div>
 
         <button
@@ -825,7 +855,7 @@ export function TargetInspector() {
         )}
       </div>
 
-      <div className="target-inspector__footer">
+      <div className={`target-inspector__footer${isTrackableFlight ? ' has-track-btn' : ''}`}>
         <button
           type="button"
           className={`inspector-action-btn${followSelected ? ' is-active' : ''}`}
@@ -836,13 +866,37 @@ export function TargetInspector() {
           <span>{followSelected ? 'FOLLOWING' : 'FOLLOW'}</span>
         </button>
 
+        {isTrackableFlight && (
+          <button
+            type="button"
+            className={`inspector-action-btn${isTrackedFlight ? ' is-tracking' : ''}`}
+            data-testid="inspector-track-toggle"
+            aria-pressed={isTrackedFlight}
+            onClick={() => {
+              if (isTrackedFlight) {
+                stopTrackingFlight();
+              } else {
+                startTrackingFlight(entity);
+              }
+            }}
+            title={
+              isTrackedFlight
+                ? 'Stop global pinned tracking for this flight'
+                : 'Pin and continuously track this flight globally'
+            }
+          >
+            <Plane size={13} aria-hidden="true" />
+            <span>{isTrackedFlight ? 'UNTRACK' : 'TRACK'}</span>
+          </button>
+        )}
+
         <button
           type="button"
           className={`inspector-action-btn${copied ? ' is-copied' : ''}`}
           onClick={() => void handleCopyPermalink()}
         >
           {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-          <span>{copied ? 'COPIED!' : 'SHARE LINK'}</span>
+          <span>{copied ? 'COPIED!' : 'SHARE'}</span>
         </button>
       </div>
     </aside>

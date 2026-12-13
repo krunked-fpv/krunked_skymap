@@ -28,7 +28,10 @@ import { AstroClient } from './workers/astroClient';
 import {
   fetchFlightsCascade,
   fetchGlobalSpecialFlights,
+  fetchTrackedFlightLive,
   pickRicherAirframeClass,
+  searchFlightsGlobal,
+  type FlightSearchResult,
 } from './services/flightsService';
 import { loadInitialTles, refreshTlesIfStale } from './services/satellitesService';
 import { fetchBalloons } from './services/balloonsService';
@@ -181,6 +184,11 @@ function parseUrlHashPatch(options: { ignoreLegacyDefaultDc?: boolean } = {}): U
     patch.skyDomeZoom = dzParam;
   }
 
+  const trackParam = params.get('track')?.trim();
+  if (trackParam) {
+    patch.trackQuery = trackParam;
+  }
+
   return Object.keys(patch).length > 0 ? patch : null;
 }
 
@@ -211,6 +219,12 @@ function buildUrlHashString(): string {
   if (s.selectedId) {
     params.set('selected', s.selectedId);
   }
+  if (s.trackedFlight) {
+    params.set(
+      'track',
+      s.trackedFlight.searchAlias || s.trackedFlight.callsign || s.trackedFlight.icaoHex
+    );
+  }
   return `#${params.toString()}`;
 }
 
@@ -232,6 +246,8 @@ export default function App() {
   const skyDomePip = useSkyStore((s) => s.skyDomePip);
   const skyDomeZoom = useSkyStore((s) => s.skyDomeZoom);
   const selectedId = useSkyStore((s) => s.selectedId);
+  const trackedFlight = useSkyStore((s) => s.trackedFlight);
+  const pendingTrackQuery = useSkyStore((s) => s.pendingTrackQuery);
   const workerReady = useSkyStore((s) => s.workerReady);
   const odidConfig = useSkyStore((s) => s.odidConfig);
   const airspace = useSkyStore((s) => s.airspace);
@@ -260,22 +276,26 @@ export default function App() {
 
   const flightsInFlightRef = useRef(false);
   const globalFlightsInFlightRef = useRef(false);
+  const trackedFlightInFlightRef = useRef(false);
   const balloonsInFlightRef = useRef(false);
   const airspaceInFlightRef = useRef(false);
 
   const flightsInFlightSinceMsRef = useRef<number>(0);
   const globalFlightsInFlightSinceMsRef = useRef<number>(0);
+  const trackedFlightInFlightSinceMsRef = useRef<number>(0);
   const balloonsInFlightSinceMsRef = useRef<number>(0);
   const airspaceInFlightSinceMsRef = useRef<number>(0);
   const lastWakeRecoveryMsRef = useRef<number>(0);
 
   const flightsAbortRef = useRef<AbortController | null>(null);
   const globalFlightsAbortRef = useRef<AbortController | null>(null);
+  const trackedFlightAbortRef = useRef<AbortController | null>(null);
   const balloonsAbortRef = useRef<AbortController | null>(null);
   const airspaceAbortRef = useRef<AbortController | null>(null);
 
   const flightsSeqRef = useRef(0);
   const globalFlightsSeqRef = useRef(0);
+  const trackedFlightSeqRef = useRef(0);
   const balloonsSeqRef = useRef(0);
   const airspaceSeqRef = useRef(0);
 
@@ -283,6 +303,7 @@ export default function App() {
   const nextFlightsDueMsRef = useRef<number>(Date.now() + 10_000);
   const lastGlobalFlightsAttemptMsRef = useRef<number>(0);
   const nextGlobalFlightsDueMsRef = useRef<number>(Date.now() + 18_000);
+  const nextTrackedFlightDueMsRef = useRef<number>(0);
   const missingSelectedSinceRef = useRef<number | null>(null);
   const zenithNotifiedRef = useRef<Set<string>>(new Set());
   const alertNotifiedRef = useRef<Set<string>>(new Set());
@@ -605,7 +626,7 @@ export default function App() {
       }
     }, 400);
     return () => window.clearTimeout(timer);
-  }, [observer, radiusKm, layers, units, layout, orbitalScope, atmosphericScope, skyDomePip, skyDomeZoom, selectedId]);
+  }, [observer, radiusKm, layers, units, layout, orbitalScope, atmosphericScope, skyDomePip, skyDomeZoom, selectedId, trackedFlight]);
 
   // 3. Dedicated SGP4 Web Worker Lifecycle & TLE Bootstrap
   useEffect(() => {
@@ -973,6 +994,142 @@ export default function App() {
     [syncAdsbSecondaryRegistries]
   );
 
+  const runTrackedFlightRefresh = useCallback(
+    async (force = false, resetBreakers = false, abortPrevious = false) => {
+      if (typeof document !== 'undefined' && document.hidden && !force) return;
+      const st0 = useSkyStore.getState();
+      const tracked = st0.trackedFlight;
+      if (!tracked) return;
+
+      if (abortPrevious && trackedFlightAbortRef.current) {
+        trackedFlightAbortRef.current.abort();
+        trackedFlightAbortRef.current = null;
+        trackedFlightInFlightRef.current = false;
+        trackedFlightInFlightSinceMsRef.current = 0;
+      }
+      if (trackedFlightInFlightRef.current) return;
+
+      trackedFlightInFlightRef.current = true;
+      const attemptNowMs = Date.now();
+      trackedFlightInFlightSinceMsRef.current = attemptNowMs;
+      const seq = ++trackedFlightSeqRef.current;
+      const controller = new AbortController();
+      trackedFlightAbortRef.current = controller;
+      nextTrackedFlightDueMsRef.current = attemptNowMs + 6_000;
+
+      const prevEntity =
+        liveKinematicsRegistry.rawTrackedFlights.get(tracked.id) ??
+        liveKinematicsRegistry.rawFlights.get(tracked.id) ??
+        liveKinematicsRegistry.rawGlobalFlights.get(tracked.id);
+
+      try {
+        const res = await fetchTrackedFlightLive(
+          tracked.icaoHex,
+          tracked.callsign,
+          st0.observer,
+          prevEntity,
+          {
+            resetBreakers,
+            signal: controller.signal,
+          }
+        );
+        if (seq !== trackedFlightSeqRef.current || controller.signal.aborted) return;
+
+        const latestStore = useSkyStore.getState();
+        if (!latestStore.trackedFlight || latestStore.trackedFlight.id !== tracked.id) return;
+
+        nextTrackedFlightDueMsRef.current = Date.now() + 6_000;
+
+        if (res.entities.length > 0) {
+          const fresh = res.entities[0];
+          liveKinematicsRegistry.rawTrackedFlights.clear();
+          liveKinematicsRegistry.rawTrackedFlights.set(fresh.id, fresh);
+          liveKinematicsRegistry.version += 1;
+
+          latestStore.updateTrackedFlight({
+            id: fresh.id,
+            icaoHex: fresh.icaoHex,
+            callsign: fresh.callsign,
+            registration: fresh.registration ?? latestStore.trackedFlight.registration,
+            aircraftType: fresh.aircraftType ?? latestStore.trackedFlight.aircraftType,
+            status: 'tracking',
+            lastUpdatedMs: fresh.timestampMs || Date.now(),
+            errorMsg: undefined,
+          });
+        } else if (res.status === 'not-found') {
+          latestStore.updateTrackedFlight({
+            status: 'signal-lost',
+            errorMsg: 'ADS-B transponder signal temporarily out of coverage',
+          });
+        } else {
+          latestStore.updateTrackedFlight({
+            status: 'signal-lost',
+            errorMsg: res.errorMsg ?? `Lookup ${res.status}`,
+          });
+        }
+      } catch (err) {
+        if (seq !== trackedFlightSeqRef.current || controller.signal.aborted) return;
+        nextTrackedFlightDueMsRef.current = Date.now() + 6_000;
+        useSkyStore.getState().updateTrackedFlight({
+          status: 'signal-lost',
+          errorMsg: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        if (seq === trackedFlightSeqRef.current) {
+          trackedFlightInFlightRef.current = false;
+          trackedFlightInFlightSinceMsRef.current = 0;
+          if (trackedFlightAbortRef.current === controller) {
+            trackedFlightAbortRef.current = null;
+          }
+        }
+      }
+    },
+    []
+  );
+
+  // Auto-resolve shared #track=... URL permalink flight queries
+  useEffect(() => {
+    if (!pendingTrackQuery) return;
+    let cancelled = false;
+    const controller = new AbortController();
+    const st = useSkyStore.getState();
+    void searchFlightsGlobal(pendingTrackQuery, st.observer, {
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        const latest = useSkyStore.getState();
+        if (latest.pendingTrackQuery !== pendingTrackQuery) return;
+        if (res.entities.length > 0) {
+          latest.startTrackingFlight(res.entities[0], res.searchAlias ?? pendingTrackQuery);
+        } else {
+          latest.setPendingTrackQuery(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          useSkyStore.getState().setPendingTrackQuery(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [pendingTrackQuery]);
+
+  // Schedule immediate polling cadence when a tracked flight becomes active or stops
+  useEffect(() => {
+    if (!trackedFlight) {
+      trackedFlightAbortRef.current?.abort();
+      trackedFlightAbortRef.current = null;
+      trackedFlightInFlightRef.current = false;
+      trackedFlightInFlightSinceMsRef.current = 0;
+      nextTrackedFlightDueMsRef.current = 0;
+      return;
+    }
+    nextTrackedFlightDueMsRef.current = Date.now() + 6_000;
+  }, [trackedFlight?.id]);
+
   const runBalloonsRefresh = useCallback(
     async (force = false, resetBreakers = false, abortPrevious = false) => {
       if (useSkyStore.getState().observer.source === 'pending') return;
@@ -1118,6 +1275,7 @@ export default function App() {
     const cleared = {
       flights: false,
       military: false,
+      tracked: false,
       balloons: false,
       airspace: false,
     };
@@ -1148,6 +1306,20 @@ export default function App() {
       globalFlightsInFlightSinceMsRef.current = 0;
       globalFlightsSeqRef.current += 1;
       cleared.military = true;
+    }
+
+    if (
+      trackedFlightInFlightRef.current &&
+      (forceAbortAll ||
+        trackedFlightInFlightSinceMsRef.current === 0 ||
+        nowMs - trackedFlightInFlightSinceMsRef.current >= STALE_INFLIGHT_LOCK_MS)
+    ) {
+      trackedFlightAbortRef.current?.abort();
+      trackedFlightAbortRef.current = null;
+      trackedFlightInFlightRef.current = false;
+      trackedFlightInFlightSinceMsRef.current = 0;
+      trackedFlightSeqRef.current += 1;
+      cleared.tracked = true;
     }
 
     if (
@@ -1190,6 +1362,7 @@ export default function App() {
       reverseGeoAbortRef.current = null;
       flightsAbortRef.current?.abort();
       globalFlightsAbortRef.current?.abort();
+      trackedFlightAbortRef.current?.abort();
       balloonsAbortRef.current?.abort();
       airspaceAbortRef.current?.abort();
     };
@@ -1315,6 +1488,9 @@ export default function App() {
     if (useSkyStore.getState().atmosphericScope === 'global') {
       void runGlobalFlightsRefresh(true, true);
     }
+    if (useSkyStore.getState().trackedFlight) {
+      void runTrackedFlightRefresh(true, true, true);
+    }
     if (astroClientRef.current && useSkyStore.getState().workerReady) {
       astroClientRef.current.tick(Date.now());
     }
@@ -1323,6 +1499,7 @@ export default function App() {
     clearStaleInFlightLocks,
     runFlightsRefresh,
     runGlobalFlightsRefresh,
+    runTrackedFlightRefresh,
     runBalloonsRefresh,
     runAirspaceRefresh,
   ]);
@@ -1350,6 +1527,12 @@ export default function App() {
       ) {
         const shouldForceGlobal = nowMs - lastGlobalFlightsAttemptMsRef.current >= 17_500;
         void runGlobalFlightsRefresh(shouldForceGlobal, false);
+      }
+      if (
+        store.trackedFlight &&
+        nowMs >= nextTrackedFlightDueMsRef.current
+      ) {
+        void runTrackedFlightRefresh(false, false);
       }
       if (feeds.balloons.nextRefreshSec <= 0 && store.layers.balloon) {
         void runBalloonsRefresh();
@@ -1397,6 +1580,13 @@ export default function App() {
           isFeedDegradedStatus(st.feeds.military.status) ||
           nowMs >= nextGlobalFlightsDueMsRef.current);
 
+      const trackedNeedsWake =
+        Boolean(st.trackedFlight) &&
+        (forceAll ||
+          cleared.tracked ||
+          st.trackedFlight?.status === 'signal-lost' ||
+          nowMs >= nextTrackedFlightDueMsRef.current);
+
       const balloonsNeedsWake =
         st.layers.balloon &&
         (forceAll ||
@@ -1411,7 +1601,13 @@ export default function App() {
           isFeedDegradedStatus(st.feeds.airspace.status) ||
           st.feeds.airspace.nextRefreshSec <= 0);
 
-      if (flightsNeedsWake || globalNeedsWake || balloonsNeedsWake || airspaceNeedsWake) {
+      if (
+        flightsNeedsWake ||
+        globalNeedsWake ||
+        trackedNeedsWake ||
+        balloonsNeedsWake ||
+        airspaceNeedsWake
+      ) {
         lastWakeRecoveryMsRef.current = nowMs;
       }
 
@@ -1427,6 +1623,13 @@ export default function App() {
           true,
           true,
           forceAll || cleared.military || isFeedDegradedStatus(st.feeds.military.status)
+        );
+      }
+      if (trackedNeedsWake) {
+        void runTrackedFlightRefresh(
+          true,
+          true,
+          forceAll || cleared.tracked || st.trackedFlight?.status === 'signal-lost'
         );
       }
       if (balloonsNeedsWake) {
@@ -1481,6 +1684,9 @@ export default function App() {
       if (st.atmosphericScope === 'global') {
         void runGlobalFlightsRefresh(true, true);
       }
+      if (st.trackedFlight) {
+        void runTrackedFlightRefresh(true, true, true);
+      }
       if (st.layers.balloon) {
         void runBalloonsRefresh(true, true);
       }
@@ -1522,6 +1728,7 @@ export default function App() {
     clearStaleInFlightLocks,
     runFlightsRefresh,
     runGlobalFlightsRefresh,
+    runTrackedFlightRefresh,
     runBalloonsRefresh,
     runAirspaceRefresh,
   ]);
@@ -1903,6 +2110,63 @@ export default function App() {
         }
       };
 
+      // Dedicated tracked flight: always kept globally & even on ground, with freshest position merged
+      if (liveKinematicsRegistry.rawTrackedFlights.size > 0) {
+        for (const [id, rawTracked] of liveKinematicsRegistry.rawTrackedFlights.entries()) {
+          const localMatch = liveKinematicsRegistry.rawFlights.get(id);
+          const globalMatch = liveKinematicsRegistry.rawGlobalFlights.get(id);
+          let best = rawTracked;
+          for (const candidate of [localMatch, globalMatch]) {
+            if (candidate && candidate.timestampMs > best.timestampMs) {
+              best = {
+                ...candidate,
+                trail:
+                  candidate.trail.length >= best.trail.length ? candidate.trail : best.trail,
+                aircraftType: candidate.aircraftType ?? best.aircraftType,
+                registration: candidate.registration ?? best.registration,
+                squawk: candidate.squawk ?? best.squawk,
+                emergencyFlag: candidate.emergencyFlag ?? best.emergencyFlag,
+                airframeClass: pickRicherAirframeClass(candidate.airframeClass, best.airframeClass),
+              };
+            }
+          }
+
+          const ageMs = nowMs - best.timestampMs;
+          const dtSec = Math.max(0, Math.min(12, ageMs / 1000));
+          const isMoving =
+            !best.onGround &&
+            best.headingValid !== false &&
+            best.speedMs > 1 &&
+            ageMs <= 15_000;
+
+          const extrap = isMoving
+            ? extrapolateDeadReckoning(
+                best.lat,
+                best.lon,
+                best.speedMs,
+                best.headingDeg,
+                dtSec,
+                best.altM,
+                best.vertRateMs
+              )
+            : { lat: best.lat, lon: best.lon, altM: best.altM };
+
+          const topocentric = computeTopocentricLookAngles(
+            obs,
+            { lat: extrap.lat, lon: extrap.lon, altM: extrap.altM },
+            true
+          );
+
+          pushExtrapolatedEntity({
+            ...best,
+            lat: extrap.lat,
+            lon: extrap.lon,
+            altM: extrap.altM,
+            topocentric,
+          });
+        }
+      }
+
       if (st.layers.flight || st.layers.military) {
         pushAtmospheric(liveKinematicsRegistry.rawFlights, 12, 60_000);
       }
@@ -2007,7 +2271,11 @@ export default function App() {
             st.setSelectedEntitySnapshot({ ...currentSelected });
           } else {
             st.setSelectedEntitySnapshot(null);
-            if (st.workerReady && st.feeds.flights.lastCheckedMs !== null) {
+            if (
+              st.selectedId !== st.trackedFlight?.id &&
+              st.workerReady &&
+              st.feeds.flights.lastCheckedMs !== null
+            ) {
               if (missingSelectedSinceRef.current === null) {
                 missingSelectedSinceRef.current = perfNow;
               } else if (perfNow - missingSelectedSinceRef.current > 2500) {
@@ -2124,6 +2392,42 @@ export default function App() {
     },
     []
   );
+
+  const handleSearchFlights = useCallback(
+    async (query: string, signal?: AbortSignal): Promise<FlightSearchResult> => {
+      const st = useSkyStore.getState();
+      const loadedFlights = new Map<string, FlightEntity>();
+      for (const entity of liveKinematicsRegistry.rawTrackedFlights.values()) {
+        loadedFlights.set(entity.id, entity);
+      }
+      for (const entity of liveKinematicsRegistry.rawFlights.values()) {
+        if (!loadedFlights.has(entity.id)) loadedFlights.set(entity.id, entity);
+      }
+      for (const entity of liveKinematicsRegistry.rawGlobalFlights.values()) {
+        if (!loadedFlights.has(entity.id)) loadedFlights.set(entity.id, entity);
+      }
+      for (const entity of liveKinematicsRegistry.entities.values()) {
+        if (
+          (entity.category === 'flight' || entity.category === 'military') &&
+          !loadedFlights.has(entity.id)
+        ) {
+          loadedFlights.set(entity.id, entity);
+        }
+      }
+      return searchFlightsGlobal(query, st.observer, {
+        signal,
+        localEntities: loadedFlights.values(),
+        prevEntities: loadedFlights,
+      });
+    },
+    []
+  );
+
+  const handleTrackFlight = useCallback((entity: FlightEntity, searchAlias?: string) => {
+    void tacticalAudio.unlock();
+    tacticalAudio.playTargetLock();
+    useSkyStore.getState().startTrackingFlight(entity, searchAlias);
+  }, []);
 
   const handleManualSweep = useCallback(() => {
     void tacticalAudio.unlock();
@@ -2273,6 +2577,8 @@ export default function App() {
         <ControlDock
           onLocateGps={handleLocateGps}
           onSearchLocation={handleSearchLocation}
+          onSearchFlights={handleSearchFlights}
+          onTrackFlight={handleTrackFlight}
           onManualSweep={handleManualSweep}
           gpsBusy={gpsBusy}
           gpsError={gpsError}

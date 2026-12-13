@@ -1848,6 +1848,7 @@ export function TacticalMap({ className }: TacticalMapProps) {
   const selectedId = useSkyStore((s) => s.selectedId);
   const hoveredId = useSkyStore((s) => s.hoveredId);
   const followSelected = useSkyStore((s) => s.followSelected);
+  const followFocusNonce = useSkyStore((s) => s.followFocusNonce);
   const units = useSkyStore((s) => s.units);
   const layout = useSkyStore((s) => s.layout);
   const counts = useSkyStore((s) => s.counts);
@@ -2782,6 +2783,7 @@ export function TacticalMap({ className }: TacticalMapProps) {
             lastEaseMsRef.current = nowMs;
             activeMap.easeTo({
               center: [normalizeLonDeg(target.lon), target.lat],
+              padding: appliedPaddingRef.current,
               duration: 240,
               easing: (t) => t,
               essential: true,
@@ -3005,20 +3007,28 @@ export function TacticalMap({ className }: TacticalMapProps) {
     }
   }, [atmosphericScope]);
 
-  // Trigger immediate easeTo when followSelected is toggled on
+  // Trigger immediate easeTo/flyTo when followSelected is toggled on or a tracked flight is focused
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapLoadedRef.current || !followSelected || !selectedId) return;
-    const target = liveKinematicsRegistry.entities.get(selectedId);
+    const target =
+      liveKinematicsRegistry.entities.get(selectedId) ??
+      liveKinematicsRegistry.rawTrackedFlights.get(selectedId);
     if (target && Number.isFinite(target.lat) && Number.isFinite(target.lon)) {
+      syncCameraPaddingRef.current?.(useSkyStore.getState().layout, false);
+      const currentZoom = typeof map.getZoom === 'function' ? map.getZoom() : 7;
+      const isTracked = useSkyStore.getState().trackedFlight?.id === selectedId;
+      const nextZoom = isTracked ? Math.max(currentZoom, 7.2) : currentZoom;
       lastEaseMsRef.current = performance.now();
       map.easeTo({
         center: [normalizeLonDeg(target.lon), target.lat],
-        duration: 450,
+        zoom: nextZoom,
+        padding: appliedPaddingRef.current,
+        duration: 550,
         essential: true,
       });
     }
-  }, [followSelected, selectedId]);
+  }, [followSelected, selectedId, followFocusNonce]);
 
   // Sync MapLibre camera padding and canvas dimensions when layout mode switches
   useEffect(() => {

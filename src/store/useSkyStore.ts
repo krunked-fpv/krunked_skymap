@@ -22,6 +22,7 @@ import {
   type SkyCategory,
   type SkyDomeZoomMode,
   type SkyEntity,
+  type TrackedFlightState,
   type UnitSystem,
 } from '../types/sky-contracts';
 import { haversineDistanceKm, normalizeAzimuthDeg } from '../math/geodesy';
@@ -36,6 +37,7 @@ export interface LiveKinematicsRegistry {
   entities: Map<string, SkyEntity>;
   rawFlights: Map<string, FlightEntity>;
   rawGlobalFlights: Map<string, FlightEntity>;
+  rawTrackedFlights: Map<string, FlightEntity>;
   rawBalloons: Map<string, BalloonEntity>;
   rawAdsbBalloons: Map<string, BalloonEntity>;
   rawDrones: Map<string, DroneEntity>;
@@ -49,6 +51,7 @@ export const liveKinematicsRegistry: LiveKinematicsRegistry = {
   entities: new Map(),
   rawFlights: new Map(),
   rawGlobalFlights: new Map(),
+  rawTrackedFlights: new Map(),
   rawBalloons: new Map(),
   rawAdsbBalloons: new Map(),
   rawDrones: new Map(),
@@ -70,6 +73,7 @@ export interface UrlHydrationPatch {
   skyDomeZoom?: SkyDomeZoomMode;
   domeRotationDeg?: number;
   selectedId?: string | null;
+  trackQuery?: string | null;
 }
 
 export interface SkyStoreState {
@@ -104,6 +108,9 @@ export interface SkyStoreState {
   selectedId: string | null;
   hoveredId: string | null;
   followSelected: boolean;
+  followFocusNonce: number;
+  trackedFlight: TrackedFlightState | null;
+  pendingTrackQuery: string | null;
   inspectorOpen: boolean;
   odidModalOpen: boolean;
   commandPaletteOpen: boolean;
@@ -164,6 +171,11 @@ export interface SkyStoreState {
   selectEntity: (id: string | null, openInspector?: boolean) => void;
   setHoveredId: (id: string | null) => void;
   setFollowSelected: (follow: boolean) => void;
+  startTrackingFlight: (entity: FlightEntity, searchAlias?: string) => void;
+  updateTrackedFlight: (patch: Partial<TrackedFlightState>) => void;
+  stopTrackingFlight: () => void;
+  focusTrackedFlight: () => void;
+  setPendingTrackQuery: (query: string | null) => void;
   setInspectorOpen: (open: boolean) => void;
   setOdidModalOpen: (open: boolean) => void;
   setCommandPaletteOpen: (open: boolean) => void;
@@ -202,7 +214,9 @@ const EMPTY_FC: GeoJSON.FeatureCollection = {
 export type RegistryPruneContext = Pick<
   SkyStoreState,
   'layers' | 'satGroups' | 'balloonSublayers' | 'droneSublayers' | 'atmosphericScope' | 'observer' | 'radiusKm'
->;
+> & {
+  trackedFlight?: TrackedFlightState | null;
+};
 
 function isBalloonSublayerEnabled(entity: BalloonEntity, sublayers: BalloonSublayerState): boolean {
   if (entity.subSource === 'windborne') return sublayers.windborne;
@@ -252,7 +266,8 @@ export function pruneLiveKinematicsRegistry(ctx: RegistryPruneContext): number {
         }
       }
     } else if (keep && (entity.category === 'flight' || entity.category === 'military')) {
-      if (ctx.atmosphericScope === 'local') {
+      const isPinnedTracked = ctx.trackedFlight?.id === id;
+      if (!isPinnedTracked && ctx.atmosphericScope === 'local') {
         if (
           haversineDistanceKm(ctx.observer.lat, ctx.observer.lon, entity.lat, entity.lon) >
           maxLocalRangeKm
@@ -575,6 +590,9 @@ export const useSkyStore = create<SkyStoreState>((set, get) => ({
   selectedId: null,
   hoveredId: null,
   followSelected: false,
+  followFocusNonce: 0,
+  trackedFlight: null,
+  pendingTrackQuery: null,
   inspectorOpen: false,
   odidModalOpen: false,
   commandPaletteOpen: false,
@@ -886,6 +904,117 @@ export const useSkyStore = create<SkyStoreState>((set, get) => ({
     })),
   setHoveredId: (hoveredId) => set({ hoveredId }),
   setFollowSelected: (followSelected) => set({ followSelected }),
+  startTrackingFlight: (entity, searchAlias) =>
+    set((state) => {
+      const normalizedAlias = searchAlias?.trim().toUpperCase();
+      const cleanAlias =
+        normalizedAlias && normalizedAlias !== entity.callsign.trim().toUpperCase()
+          ? normalizedAlias
+          : undefined;
+
+      liveKinematicsRegistry.rawTrackedFlights.clear();
+      liveKinematicsRegistry.rawTrackedFlights.set(entity.id, entity);
+      liveKinematicsRegistry.entities.set(entity.id, entity);
+      liveKinematicsRegistry.version += 1;
+
+      const nextLayers = state.layers[entity.category]
+        ? state.layers
+        : { ...state.layers, [entity.category]: true };
+
+      const needsObserverUnlock = state.observer.source === 'pending';
+      const nextObserver = needsObserverUnlock
+        ? {
+            lat: entity.lat,
+            lon: entity.lon,
+            altM: 0,
+            label: cleanAlias ? `Tracking ${cleanAlias}` : `Tracking ${entity.callsign}`,
+            source: 'search' as const,
+          }
+        : state.observer;
+
+      const nextLayout =
+        state.layout === 'dome' && entity.topocentric.belowHorizon ? 'split' : state.layout;
+
+      return {
+        observer: nextObserver,
+        locationStatus: needsObserverUnlock ? 'ready' : state.locationStatus,
+        locationError: needsObserverUnlock ? null : state.locationError,
+        layers: nextLayers,
+        layout: nextLayout,
+        trackedFlight: {
+          id: entity.id,
+          icaoHex: entity.icaoHex,
+          callsign: entity.callsign,
+          searchAlias: cleanAlias,
+          registration: entity.registration,
+          aircraftType: entity.aircraftType,
+          status: 'tracking',
+          lastUpdatedMs: entity.timestampMs || Date.now(),
+        },
+        pendingTrackQuery: null,
+        selectedId: entity.id,
+        inspectorOpen: true,
+        followSelected: true,
+        followFocusNonce: state.followFocusNonce + 1,
+        selectedEntitySnapshot: { ...entity },
+        commandPaletteOpen: false,
+      };
+    }),
+  updateTrackedFlight: (patch) =>
+    set((state) => {
+      if (!state.trackedFlight) return {};
+      return {
+        trackedFlight: {
+          ...state.trackedFlight,
+          ...patch,
+        },
+      };
+    }),
+  stopTrackingFlight: () =>
+    set((state) => {
+      const prevId = state.trackedFlight?.id ?? null;
+      liveKinematicsRegistry.rawTrackedFlights.clear();
+      if (prevId && !liveKinematicsRegistry.rawFlights.has(prevId) && !liveKinematicsRegistry.rawGlobalFlights.has(prevId)) {
+        liveKinematicsRegistry.entities.delete(prevId);
+      }
+      liveKinematicsRegistry.version += 1;
+      const wasSelected = prevId !== null && state.selectedId === prevId;
+      return {
+        trackedFlight: null,
+        pendingTrackQuery: null,
+        followSelected: wasSelected ? false : state.followSelected,
+        selectedId: wasSelected ? null : state.selectedId,
+        inspectorOpen: wasSelected ? false : state.inspectorOpen,
+        selectedEntitySnapshot: wasSelected ? null : state.selectedEntitySnapshot,
+      };
+    }),
+  focusTrackedFlight: () =>
+    set((state) => {
+      if (!state.trackedFlight) return {};
+      const trackedId = state.trackedFlight.id;
+      const liveEntity =
+        liveKinematicsRegistry.entities.get(trackedId) ??
+        liveKinematicsRegistry.rawTrackedFlights.get(trackedId) ??
+        null;
+      const nextLayers =
+        liveEntity && !state.layers[liveEntity.category]
+          ? { ...state.layers, [liveEntity.category]: true }
+          : state.layers;
+      const nextLayout =
+        state.layout === 'dome' && (!liveEntity || liveEntity.topocentric.belowHorizon)
+          ? 'split'
+          : state.layout;
+      return {
+        layers: nextLayers,
+        layout: nextLayout,
+        selectedId: trackedId,
+        inspectorOpen: true,
+        followSelected: true,
+        followFocusNonce: state.followFocusNonce + 1,
+        selectedEntitySnapshot: liveEntity ? { ...liveEntity } : state.selectedEntitySnapshot,
+      };
+    }),
+  setPendingTrackQuery: (pendingTrackQuery) => set({ pendingTrackQuery }),
   setInspectorOpen: (inspectorOpen) => set({ inspectorOpen }),
   setOdidModalOpen: (odidModalOpen) => set({ odidModalOpen }),
   setCommandPaletteOpen: (commandPaletteOpen) =>
@@ -993,6 +1122,8 @@ export const useSkyStore = create<SkyStoreState>((set, get) => ({
             ? normalizeAzimuthDeg(patch.domeRotationDeg)
             : state.domeRotationDeg,
         selectedId: patch.selectedId !== undefined ? patch.selectedId : state.selectedId,
+        pendingTrackQuery:
+          patch.trackQuery !== undefined ? patch.trackQuery : state.pendingTrackQuery,
         hoveredId:
           state.hoveredId && !liveKinematicsRegistry.entities.has(state.hoveredId)
             ? null

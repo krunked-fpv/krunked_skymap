@@ -13,6 +13,8 @@ import {
   AlertTriangle,
   ChevronUp,
   Crosshair,
+  Navigation,
+  Plane,
   RefreshCw,
   Search,
   X,
@@ -26,11 +28,21 @@ import {
   type FeedHealthStatus,
   type FeedKey,
   type FeedTelemetryState,
+  type FlightEntity,
   type SatelliteGroup,
   type SkyCategory,
 } from '../../types/sky-contracts';
+import {
+  isLikelyFlightQuery,
+  type FlightSearchResult,
+} from '../../services/flightsService';
 import { useSkyStore } from '../../store/useSkyStore';
-import { formatCoords } from '../inspector/unitFormatters';
+import {
+  formatAltitude,
+  formatCoords,
+  formatDistance,
+  formatSpeed,
+} from '../inspector/unitFormatters';
 
 export interface LocationSearchResult {
   lat: number;
@@ -43,6 +55,8 @@ export interface LocationSearchResult {
 export interface ControlDockProps {
   onLocateGps: () => void;
   onSearchLocation: (query: string) => Promise<LocationSearchResult[]>;
+  onSearchFlights?: (query: string, signal?: AbortSignal) => Promise<FlightSearchResult>;
+  onTrackFlight?: (entity: FlightEntity, searchAlias?: string) => void;
   onManualSweep: () => void;
   gpsBusy?: boolean;
   gpsError?: string | null;
@@ -177,6 +191,8 @@ function CategoryGlyph({ category }: { category: SkyCategory }) {
 export function ControlDock({
   onLocateGps,
   onSearchLocation,
+  onSearchFlights,
+  onTrackFlight,
   onManualSweep,
   gpsBusy = false,
   gpsError = null,
@@ -187,6 +203,10 @@ export function ControlDock({
   const radiusKm = useSkyStore((s) => s.radiusKm);
   const setRadiusKm = useSkyStore((s) => s.setRadiusKm);
   const atmosphericScope = useSkyStore((s) => s.atmosphericScope);
+  const units = useSkyStore((s) => s.units);
+  const trackedFlight = useSkyStore((s) => s.trackedFlight);
+  const focusTrackedFlight = useSkyStore((s) => s.focusTrackedFlight);
+  const stopTrackingFlight = useSkyStore((s) => s.stopTrackingFlight);
   const layers = useSkyStore((s) => s.layers);
   const toggleLayer = useSkyStore((s) => s.toggleLayer);
   const satGroups = useSkyStore((s) => s.satGroups);
@@ -208,7 +228,16 @@ export function ControlDock({
 
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<LocationSearchResult[]>([]);
+  const [flightResults, setFlightResults] = useState<FlightEntity[]>([]);
+  const [flightSearchMeta, setFlightSearchMeta] = useState<{
+    status: FlightSearchResult['status'] | null;
+    checkedQueries: string[];
+    translatedCallsign?: string;
+    searchAlias?: string;
+    errorMsg?: string;
+  }>({ status: null, checkedQueries: [] });
   const [searching, setSearching] = useState(false);
+  const [searchingFlight, setSearchingFlight] = useState(false);
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
 
@@ -255,49 +284,94 @@ export function ControlDock({
   }, [commandPaletteOpen]);
 
   const runSearch = useCallback(
-    async (rawQuery: string): Promise<LocationSearchResult[] | null> => {
+    async (
+      rawQuery: string
+    ): Promise<{
+      flights: FlightEntity[];
+      locations: LocationSearchResult[];
+      searchAlias?: string;
+    } | null> => {
       const trimmed = rawQuery.trim();
       abortRef.current?.abort();
       if (!trimmed) {
         requestSeqRef.current += 1;
         lastResolvedQueryRef.current = '';
         setResults([]);
+        setFlightResults([]);
+        setFlightSearchMeta({ status: null, checkedQueries: [] });
         setDropdownOpen(false);
         setActiveIndex(-1);
         setSearching(false);
-        return [];
+        setSearchingFlight(false);
+        return { flights: [], locations: [] };
       }
 
       const controller = new AbortController();
       abortRef.current = controller;
       const seq = ++requestSeqRef.current;
+      const flightLike = Boolean(onSearchFlights) && isLikelyFlightQuery(trimmed);
       setSearching(true);
+      setSearchingFlight(flightLike);
 
       try {
-        const nextResults = await onSearchLocation(trimmed);
+        const flightPromise: Promise<FlightSearchResult | null> = onSearchFlights
+          ? onSearchFlights(trimmed, controller.signal).catch(() => null)
+          : Promise.resolve(null);
+        const locationPromise: Promise<LocationSearchResult[]> = flightLike
+          ? Promise.resolve([])
+          : onSearchLocation(trimmed).catch(() => []);
+
+        const [flightRes, nextLocations] = await Promise.all([flightPromise, locationPromise]);
         if (controller.signal.aborted || seq !== requestSeqRef.current) return null;
+
+        const nextFlights = flightRes?.entities ?? [];
+        const totalMatches = nextFlights.length + nextLocations.length;
         lastResolvedQueryRef.current = trimmed;
-        setResults(nextResults);
-        setDropdownOpen(nextResults.length > 0);
-        setActiveIndex(nextResults.length > 0 ? 0 : -1);
-        return nextResults;
+        setFlightResults(nextFlights);
+        setFlightSearchMeta(
+          flightLike && flightRes
+            ? {
+                status: flightRes.status,
+                checkedQueries: flightRes.checkedQueries,
+                translatedCallsign: flightRes.translatedCallsign,
+                searchAlias: flightRes.searchAlias,
+                errorMsg: flightRes.errorMsg,
+              }
+            : {
+                status: nextFlights.length > 0 ? 'live' : null,
+                checkedQueries: flightRes?.checkedQueries ?? [],
+                translatedCallsign: flightRes?.translatedCallsign,
+                searchAlias: flightRes?.searchAlias,
+              }
+        );
+        setResults(nextLocations);
+        setDropdownOpen(totalMatches > 0);
+        setActiveIndex(totalMatches > 0 ? 0 : -1);
+        return {
+          flights: nextFlights,
+          locations: nextLocations,
+          searchAlias: flightRes?.searchAlias,
+        };
       } catch {
         if (controller.signal.aborted || seq !== requestSeqRef.current) return null;
         lastResolvedQueryRef.current = '';
         setResults([]);
+        setFlightResults([]);
+        setFlightSearchMeta({ status: null, checkedQueries: [] });
         setDropdownOpen(false);
         setActiveIndex(-1);
-        return [];
+        return { flights: [], locations: [] };
       } finally {
         if (!controller.signal.aborted && seq === requestSeqRef.current) {
           setSearching(false);
+          setSearchingFlight(false);
         }
       }
     },
-    [onSearchLocation],
+    [onSearchLocation, onSearchFlights],
   );
 
-  // 250ms debounced location/coordinate search
+  // 250ms debounced flight & location/coordinate search
   useEffect(() => {
     if (debounceRef.current !== null) {
       window.clearTimeout(debounceRef.current);
@@ -314,9 +388,12 @@ export function ControlDock({
       requestSeqRef.current += 1;
       lastResolvedQueryRef.current = '';
       setResults([]);
+      setFlightResults([]);
+      setFlightSearchMeta({ status: null, checkedQueries: [] });
       setDropdownOpen(false);
       setActiveIndex(-1);
       setSearching(false);
+      setSearchingFlight(false);
       return;
     }
 
@@ -331,6 +408,21 @@ export function ControlDock({
       }
     };
   }, [query, runSearch]);
+
+  const selectFlightResult = (entity: FlightEntity, explicitAlias?: string) => {
+    const alias = explicitAlias ?? flightSearchMeta.searchAlias;
+    suppressNextSearchRef.current = entity.callsign.trim();
+    lastResolvedQueryRef.current = '';
+    if (onTrackFlight) {
+      onTrackFlight(entity, alias);
+    } else {
+      useSkyStore.getState().startTrackingFlight(entity, alias);
+    }
+    setQuery(alias || entity.callsign);
+    setDropdownOpen(false);
+    setActiveIndex(-1);
+    setCommandPaletteOpen(false);
+  };
 
   const selectSearchResult = (item: LocationSearchResult) => {
     suppressNextSearchRef.current = item.label.trim();
@@ -348,6 +440,8 @@ export function ControlDock({
     setCommandPaletteOpen(false);
   };
 
+  const totalResultCount = flightResults.length + results.length;
+
   const submitQuerySearch = async () => {
     const trimmed = query.trim();
     if (!trimmed) return;
@@ -355,16 +449,26 @@ export function ControlDock({
       window.clearTimeout(debounceRef.current);
       debounceRef.current = null;
     }
-    if (results.length > 0 && lastResolvedQueryRef.current === trimmed) {
-      const chosen = results[activeIndex >= 0 ? activeIndex : 0];
-      if (chosen) {
-        selectSearchResult(chosen);
+    if (totalResultCount > 0 && lastResolvedQueryRef.current === trimmed) {
+      const idx = activeIndex >= 0 ? activeIndex : 0;
+      if (idx < flightResults.length) {
+        selectFlightResult(flightResults[idx]);
+        return;
+      }
+      const locChosen = results[idx - flightResults.length];
+      if (locChosen) {
+        selectSearchResult(locChosen);
         return;
       }
     }
-    const nextResults = await runSearch(trimmed);
-    if (nextResults && nextResults.length > 0) {
-      selectSearchResult(nextResults[0]);
+    const nextOutcome = await runSearch(trimmed);
+    if (!nextOutcome) return;
+    if (nextOutcome.flights.length > 0) {
+      selectFlightResult(nextOutcome.flights[0], nextOutcome.searchAlias);
+      return;
+    }
+    if (nextOutcome.locations.length > 0) {
+      selectSearchResult(nextOutcome.locations[0]);
     }
   };
 
@@ -376,20 +480,20 @@ export function ControlDock({
   const handleSearchKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === 'ArrowDown') {
       event.preventDefault();
-      if (!dropdownOpen && results.length > 0) {
+      if (!dropdownOpen && totalResultCount > 0) {
         setDropdownOpen(true);
         setActiveIndex(0);
-      } else if (results.length > 0) {
-        setActiveIndex((prev) => (prev + 1) % results.length);
+      } else if (totalResultCount > 0) {
+        setActiveIndex((prev) => (prev + 1) % totalResultCount);
       }
       return;
     }
 
     if (event.key === 'ArrowUp') {
       event.preventDefault();
-      if (results.length > 0) {
+      if (totalResultCount > 0) {
         setDropdownOpen(true);
-        setActiveIndex((prev) => (prev <= 0 ? results.length - 1 : prev - 1));
+        setActiveIndex((prev) => (prev <= 0 ? totalResultCount - 1 : prev - 1));
       }
       return;
     }
@@ -452,7 +556,7 @@ export function ControlDock({
         data-testid="command-palette-dialog"
         role="dialog"
         aria-modal="true"
-        aria-label="Observer Location Command Palette"
+        aria-label="Flight and Location Search Command Palette"
         onMouseDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
       >
@@ -468,11 +572,11 @@ export function ControlDock({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 onFocus={() => {
-                  if (results.length > 0) setDropdownOpen(true);
+                  if (totalResultCount > 0) setDropdownOpen(true);
                 }}
                 onKeyDown={handleSearchKeyDown}
-                placeholder="City, airport, ICAO, or coordinates (lat, lon)..."
-                aria-label="Search observer city, airport, ICAO, or coordinates"
+                placeholder="Flight (DL2058, DAL2058, N846DN), city, or lat, lon..."
+                aria-label="Search live flight number, callsign, tail, city, airport, or coordinates"
                 aria-expanded={dropdownOpen}
                 aria-autocomplete="list"
                 role="combobox"
@@ -485,11 +589,13 @@ export function ControlDock({
                     lastResolvedQueryRef.current = '';
                     setQuery('');
                     setResults([]);
+                    setFlightResults([]);
+                    setFlightSearchMeta({ status: null, checkedQueries: [] });
                     setDropdownOpen(false);
                     setActiveIndex(-1);
                     searchInputRef.current?.focus();
                   }}
-                  aria-label="Clear location search"
+                  aria-label="Clear search"
                 >
                   <X size={13} aria-hidden="true" />
                 </button>
@@ -501,9 +607,9 @@ export function ControlDock({
               className="command-palette__submit-btn"
               data-testid="command-palette-submit"
               disabled={!query.trim()}
-              title="Jump directly to entered coordinates or top location match"
+              title="Track matching flight or jump to location / coordinates"
             >
-              GO
+              {isLikelyFlightQuery(query) ? 'TRACK' : 'GO'}
             </button>
           </form>
 
@@ -538,41 +644,227 @@ export function ControlDock({
             </div>
           )}
 
+          {trackedFlight && (
+            <div className="palette-tracked-banner" data-testid="palette-tracked-banner">
+              <div className="palette-tracked-banner__info">
+                <span
+                  className={`palette-tracked-banner__dot${
+                    trackedFlight.status === 'signal-lost' ? ' is-lost' : ''
+                  }`}
+                  aria-hidden="true"
+                />
+                <Plane size={13} color="#22D3EE" aria-hidden="true" style={{ flexShrink: 0 }} />
+                <span className="palette-tracked-banner__title tabular">
+                  {trackedFlight.searchAlias
+                    ? `${trackedFlight.searchAlias} · ${trackedFlight.callsign}`
+                    : trackedFlight.callsign}
+                </span>
+                <span className="palette-tracked-banner__meta tabular">
+                  {[
+                    trackedFlight.aircraftType,
+                    trackedFlight.registration,
+                    trackedFlight.status === 'signal-lost' ? 'SIGNAL LOST' : 'TRACKING LIVE',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </span>
+              </div>
+              <div className="palette-tracked-banner__actions">
+                <button
+                  type="button"
+                  className="palette-tracked-banner__btn is-focus"
+                  onClick={() => {
+                    focusTrackedFlight();
+                    setCommandPaletteOpen(false);
+                  }}
+                >
+                  <Navigation size={11} aria-hidden="true" />
+                  <span>FOCUS</span>
+                </button>
+                <button
+                  type="button"
+                  className="palette-tracked-banner__btn is-stop"
+                  onClick={() => stopTrackingFlight()}
+                >
+                  <X size={11} aria-hidden="true" />
+                  <span>STOP</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {searching && (
             <div className="command-palette__section-head">
-              <span>Resolving geodetic coordinates...</span>
+              <span>
+                {searchingFlight
+                  ? 'Scanning global ADS-B transponders...'
+                  : 'Resolving flights & geodetic coordinates...'}
+              </span>
+            </div>
+          )}
+
+          {!searching &&
+            flightResults.length === 0 &&
+            flightSearchMeta.status &&
+            flightSearchMeta.status !== 'live' && (
+              <div
+                className={`dock-notice ${
+                  flightSearchMeta.status === 'not-found'
+                    ? 'dock-notice--sonde'
+                    : 'dock-notice--error'
+                }`}
+                data-testid="command-palette-flight-empty"
+                role="status"
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, width: '100%' }}>
+                  <span>
+                    {flightSearchMeta.status === 'not-found'
+                      ? `No live ADS-B signal for "${query.trim()}"${
+                          flightSearchMeta.translatedCallsign
+                            ? ` (checked ICAO ${flightSearchMeta.translatedCallsign})`
+                            : ''
+                        }. Flight may be parked, outside coverage, or not yet departed.`
+                      : flightSearchMeta.status === 'offline'
+                        ? 'Offline — unable to query live ADS-B flight transponders.'
+                        : flightSearchMeta.status === 'rate-limited'
+                          ? 'ADS-B lookup rate-limited — wait a moment and retry.'
+                          : `Flight lookup unavailable${
+                              flightSearchMeta.errorMsg
+                                ? ` (${flightSearchMeta.errorMsg.split(' | ')[0]})`
+                                : ''
+                            }.`}
+                  </span>
+                  <button
+                    type="button"
+                    className="dock-feed-diag__retry-btn"
+                    onClick={() => void runSearch(query)}
+                  >
+                    <RefreshCw size={10} aria-hidden="true" />
+                    <span>Retry</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+          {dropdownOpen && flightResults.length > 0 && (
+            <div>
+              <div className="command-palette__section-head" style={{ marginBottom: 6 }}>
+                <span>Live Flight Matches</span>
+                <span className="tabular">
+                  {flightSearchMeta.searchAlias && flightSearchMeta.translatedCallsign
+                    ? `${flightSearchMeta.searchAlias} → ${flightSearchMeta.translatedCallsign}`
+                    : flightResults.length}
+                </span>
+              </div>
+              <ul className="command-palette__results" role="listbox">
+                {flightResults.map((flight, idx) => {
+                  const isActive = idx === activeIndex;
+                  const altText = flight.onGround
+                    ? 'ON GROUND'
+                    : formatAltitude(flight.altBaroM ?? flight.altM, units);
+                  const speedText = formatSpeed(flight.speedMs, units);
+                  const distText =
+                    observer.source !== 'pending'
+                      ? formatDistance(flight.topocentric.groundDistKm, units)
+                      : formatCoords(flight.lat, flight.lon, 1);
+                  const metaLine = [
+                    flight.aircraftType,
+                    flight.registration && flight.registration !== flight.callsign
+                      ? flight.registration
+                      : undefined,
+                    flight.country !== 'Unknown' ? flight.country : undefined,
+                    `HEX ${flight.icaoHex.toUpperCase()}`,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ');
+
+                  return (
+                    <li
+                      key={flight.id}
+                      role="option"
+                      aria-selected={isActive}
+                      data-testid={`command-palette-flight-${idx}`}
+                      className={`dock-search-option dock-search-option--flight${
+                        isActive ? ' is-active' : ''
+                      }`}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                      }}
+                      onClick={() => selectFlightResult(flight)}
+                      onMouseEnter={() => setActiveIndex(idx)}
+                    >
+                      <div className="dock-search-option__top">
+                        <span className="dock-search-option__flight-id">
+                          <Plane
+                            size={12}
+                            color={CATEGORY_COLORS[flight.category]}
+                            aria-hidden="true"
+                            style={{ flexShrink: 0 }}
+                          />
+                          <span className="dock-search-option__label tabular">
+                            {flight.callsign}
+                          </span>
+                          {flightSearchMeta.searchAlias &&
+                            flightSearchMeta.searchAlias !== flight.callsign.toUpperCase() && (
+                              <span className="dock-search-option__alias tabular">
+                                {flightSearchMeta.searchAlias}
+                              </span>
+                            )}
+                          <span
+                            className={`dock-search-option__badge tabular${
+                              flight.onGround ? ' is-ground' : ''
+                            }`}
+                          >
+                            {flight.onGround ? 'GROUND' : 'LIVE'}
+                          </span>
+                        </span>
+                        <span className="dock-search-option__coords tabular">
+                          {altText} · {speedText}
+                        </span>
+                      </div>
+                      <div className="dock-search-option__top">
+                        <span className="dock-search-option__sub">{metaLine}</span>
+                        <span className="dock-search-option__dist tabular">{distText} · TRACK →</span>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
             </div>
           )}
 
           {dropdownOpen && results.length > 0 && (
             <div>
               <div className="command-palette__section-head" style={{ marginBottom: 6 }}>
-                <span>Search Matches</span>
+                <span>Location Matches</span>
                 <span className="tabular">{results.length}</span>
               </div>
               <ul className="command-palette__results" role="listbox">
-                {results.map((item, idx) => (
-                  <li
-                    key={`${item.lat}-${item.lon}-${item.label}-${idx}`}
-                    role="option"
-                    aria-selected={idx === activeIndex}
-                    data-testid={`command-palette-result-${idx}`}
-                    className={`dock-search-option${idx === activeIndex ? ' is-active' : ''}`}
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                    }}
-                    onClick={() => selectSearchResult(item)}
-                    onMouseEnter={() => setActiveIndex(idx)}
-                  >
-                    <div className="dock-search-option__top">
-                      <span className="dock-search-option__label">{item.label}</span>
-                      <span className="dock-search-option__coords tabular">
-                        {formatCoords(item.lat, item.lon, 2)}
-                      </span>
-                    </div>
-                    <span className="dock-search-option__sub">{item.subtitle}</span>
-                  </li>
-                ))}
+                {results.map((item, idx) => {
+                  const combinedIdx = flightResults.length + idx;
+                  return (
+                    <li
+                      key={`${item.lat}-${item.lon}-${item.label}-${idx}`}
+                      role="option"
+                      aria-selected={combinedIdx === activeIndex}
+                      data-testid={`command-palette-result-${idx}`}
+                      className={`dock-search-option${combinedIdx === activeIndex ? ' is-active' : ''}`}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                      }}
+                      onClick={() => selectSearchResult(item)}
+                      onMouseEnter={() => setActiveIndex(combinedIdx)}
+                    >
+                      <div className="dock-search-option__top">
+                        <span className="dock-search-option__label">{item.label}</span>
+                        <span className="dock-search-option__coords tabular">
+                          {formatCoords(item.lat, item.lon, 2)}
+                        </span>
+                      </div>
+                      <span className="dock-search-option__sub">{item.subtitle}</span>
+                    </li>
+                  );
+                })}
               </ul>
             </div>
           )}
@@ -615,7 +907,7 @@ export function ControlDock({
         </div>
 
         <div className="command-palette__footer tabular">
-          <span>↑↓ Navigate · ↵ or GO Jump to Station</span>
+          <span>↑↓ Navigate · ↵ Track Flight or Jump to Station</span>
           <span>ESC Close</span>
         </div>
       </div>

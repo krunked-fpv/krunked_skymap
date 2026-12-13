@@ -82,7 +82,19 @@ export type BalloonSubSource = 'windborne' | 'sondehub' | 'sondehub-amateur' | '
 
 export type DroneSubSource = 'adsb-uas' | 'odid-live' | 'odid-sim';
 
-export type AdsbSourceFeed = 'point' | 'mil' | 'ladd' | 'pia' | 'opensky';
+export type AdsbSourceFeed = 'point' | 'mil' | 'ladd' | 'pia' | 'opensky' | 'lookup';
+
+export interface TrackedFlightState {
+  id: string;
+  icaoHex: string;
+  callsign: string;
+  searchAlias?: string;
+  registration?: string;
+  aircraftType?: string;
+  status: 'tracking' | 'searching' | 'signal-lost';
+  lastUpdatedMs: number | null;
+  errorMsg?: string;
+}
 
 export interface BalloonSublayerState {
   windborne: boolean;

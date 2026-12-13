@@ -141,8 +141,14 @@ interface CachedGlobalFlightsEntry extends CachedFlightsEntry {
 const lastCachedFlightsByKey = new Map<string, CachedFlightsEntry>();
 const lastCachedGlobalFlightsByKey = new Map<string, CachedGlobalFlightsEntry>();
 
+export const flightLookupCircuitBreaker = new CircuitBreaker({
+  failureThreshold: 3,
+  resetTimeoutMs: 20_000,
+});
+
 let viteProxyUnavailable = false;
 let globalViteProxyUnavailable = false;
+let lookupViteProxyUnavailable = false;
 
 export function clearFlightsServiceCache(): void {
   lastCachedFlightsByKey.clear();
@@ -154,6 +160,9 @@ export function clearFlightsServiceCache(): void {
   globalAdsbRateLimiter.reset();
   globalFlightsCircuitBreaker.reset();
   globalViteProxyUnavailable = false;
+
+  flightLookupCircuitBreaker.reset();
+  lookupViteProxyUnavailable = false;
 }
 
 const MILITARY_HEX_RANGES: ReadonlyArray<readonly [number, number]> = [
@@ -2109,5 +2118,870 @@ export async function fetchGlobalSpecialFlights(
     sourceCounts: { mil: 0, ladd: 0, pia: 0 },
     httpStatus,
     errorMsg,
+  };
+}
+
+/**
+ * Common 2-character IATA airline designator -> 3-letter ICAO telephony/transponder callsign prefix.
+ * Lets users search consumer flight numbers (e.g. "DL2058", "UA 123", "B614") and resolve
+ * live ADS-B transponder callsigns ("DAL2058", "UAL123", "JBU14").
+ */
+export const IATA_TO_ICAO_AIRLINES: Readonly<Record<string, string>> = {
+  // North America — Mainline & LCC
+  AA: 'AAL', // American Airlines
+  AC: 'ACA', // Air Canada
+  AS: 'ASA', // Alaska Airlines
+  B6: 'JBU', // JetBlue
+  DL: 'DAL', // Delta Air Lines
+  F8: 'FLE', // Flair Airlines
+  F9: 'FFT', // Frontier Airlines
+  G4: 'AAY', // Allegiant Air
+  HA: 'HAL', // Hawaiian Airlines
+  MX: 'MXY', // Breeze Airways
+  NK: 'NKS', // Spirit Airlines
+  PD: 'POE', // Porter Airlines
+  SY: 'SCX', // Sun Country Airlines
+  TS: 'TSC', // Air Transat
+  UA: 'UAL', // United Airlines
+  WN: 'SWA', // Southwest Airlines
+  WS: 'WJA', // WestJet
+  XP: 'VXP', // Avelo Airlines
+  // North America — Regional & Cargo
+  '3M': 'SIL', // Silver Airways
+  '4B': 'BTQ', // Boutique Air
+  '5X': 'UPS', // UPS Airlines
+  '5Y': 'GTI', // Atlas Air
+  '7H': 'ERH', // Ravn Alaska
+  '9E': 'EDV', // Endeavor Air (Delta Connection)
+  '9K': 'KAP', // Cape Air
+  C5: 'UCA', // CommuteAir
+  FX: 'FDX', // FedEx Express
+  G7: 'GJS', // GoJet Airlines
+  K4: 'CKS', // Kalitta Air
+  MQ: 'ENY', // Envoy Air
+  OH: 'JIA', // PSA Airlines
+  OO: 'SKW', // SkyWest Airlines
+  PT: 'PDT', // Piedmont Airlines
+  QX: 'QXE', // Horizon Air
+  YV: 'ASH', // Mesa Airlines
+  YX: 'RPA', // Republic Airways
+  ZW: 'AWI', // Air Wisconsin
+  // Europe
+  '4Y': 'OCN', // Discover Airlines
+  A3: 'AEE', // Aegean Airlines
+  AF: 'AFR', // Air France
+  AY: 'FIN', // Finnair
+  AZ: 'ITY', // ITA Airways
+  BA: 'BAW', // British Airways
+  BT: 'BTI', // airBaltic
+  BY: 'TOM', // TUI Airways
+  CV: 'CLX', // Cargolux
+  D0: 'DHK', // DHL Air UK
+  DE: 'CFG', // Condor
+  DY: 'NOZ', // Norwegian
+  EI: 'EIN', // Aer Lingus
+  EN: 'DLA', // Air Dolomiti
+  EW: 'EWG', // Eurowings
+  FI: 'ICE', // Icelandair
+  FR: 'RYR', // Ryanair
+  HV: 'TRA', // Transavia
+  IB: 'IBE', // Iberia
+  JU: 'ASL', // Air Serbia
+  KL: 'KLM', // KLM
+  LH: 'DLH', // Lufthansa
+  LO: 'LOT', // LOT Polish
+  LS: 'EXS', // Jet2
+  LX: 'SWR', // SWISS
+  OK: 'CSA', // Czech Airlines
+  OS: 'AUA', // Austrian Airlines
+  OU: 'CTN', // Croatia Airlines
+  PC: 'PGT', // Pegasus Airlines
+  QY: 'BCS', // European Air Transport (DHL)
+  RO: 'ROT', // TAROM
+  SK: 'SAS', // SAS Scandinavian
+  SN: 'BEL', // Brussels Airlines
+  SU: 'AFL', // Aeroflot
+  TK: 'THY', // Turkish Airlines
+  TO: 'TVF', // Transavia France
+  TP: 'TAP', // TAP Air Portugal
+  U2: 'EZY', // easyJet
+  UX: 'AEA', // Air Europa
+  VS: 'VIR', // Virgin Atlantic
+  VY: 'VLG', // Vueling
+  W6: 'WZZ', // Wizz Air
+  // Middle East & Africa
+  AT: 'RAM', // Royal Air Maroc
+  EK: 'UAE', // Emirates
+  ET: 'ETH', // Ethiopian Airlines
+  EY: 'ETD', // Etihad Airways
+  GF: 'GFA', // Gulf Air
+  KQ: 'KQA', // Kenya Airways
+  LY: 'ELY', // El Al
+  MS: 'MSR', // EgyptAir
+  QR: 'QTR', // Qatar Airways
+  RJ: 'RJA', // Royal Jordanian
+  SA: 'SAA', // South African Airways
+  SV: 'SVA', // Saudia
+  WY: 'OMA', // Oman Air
+  // Asia-Pacific
+  '3U': 'CSC', // Sichuan Airlines
+  '5J': 'CEB', // Cebu Pacific
+  '6E': 'IGO', // IndiGo
+  '7C': 'JJA', // Jeju Air
+  AI: 'AIC', // Air India
+  AK: 'AXM', // AirAsia
+  BC: 'SKY', // Skymark Airlines
+  BI: 'RBA', // Royal Brunei
+  BR: 'EVA', // EVA Air
+  BX: 'ABL', // Air Busan
+  CA: 'CCA', // Air China
+  CI: 'CAL', // China Airlines
+  CX: 'CPA', // Cathay Pacific
+  CZ: 'CSN', // China Southern
+  DD: 'NOK', // Nok Air
+  FD: 'AIQ', // Thai AirAsia
+  FJ: 'FJI', // Fiji Airways
+  GA: 'GIA', // Garuda Indonesia
+  GK: 'JJP', // Jetstar Japan
+  HU: 'CHH', // Hainan Airlines
+  HX: 'CRK', // Hong Kong Airlines
+  IT: 'TTW', // Tigerair Taiwan
+  JL: 'JAL', // Japan Airlines
+  JQ: 'JST', // Jetstar
+  JX: 'SJX', // STARLUX Airlines
+  KC: 'KZR', // Air Astana
+  KE: 'KAL', // Korean Air
+  LJ: 'JNA', // Jin Air
+  MF: 'CXA', // XiamenAir
+  MH: 'MAS', // Malaysia Airlines
+  MM: 'APJ', // Peach Aviation
+  MU: 'CES', // China Eastern
+  NH: 'ANA', // All Nippon Airways
+  NZ: 'ANZ', // Air New Zealand
+  OD: 'MXD', // Batik Air Malaysia
+  OZ: 'AAR', // Asiana Airlines
+  PG: 'BKP', // Bangkok Airways
+  PK: 'PIA', // Pakistan International
+  PR: 'PAL', // Philippine Airlines
+  QF: 'QFA', // Qantas
+  QZ: 'AWQ', // Indonesia AirAsia
+  S7: 'SBI', // S7 Airlines
+  SL: 'TLM', // Thai Lion Air
+  SQ: 'SIA', // Singapore Airlines
+  TG: 'THA', // Thai Airways
+  TN: 'THT', // Air Tahiti Nui
+  TR: 'TGW', // Scoot
+  TW: 'TWB', // T'way Air
+  UK: 'VTI', // Vistara
+  UL: 'ALK', // SriLankan Airlines
+  UO: 'HKE', // HK Express
+  VA: 'VOZ', // Virgin Australia
+  VJ: 'VJC', // VietJet Air
+  VN: 'HVN', // Vietnam Airlines
+  ZE: 'ESR', // Eastar Jet
+  // Latin America & Caribbean
+  AD: 'AZU', // Azul
+  AM: 'AMX', // Aeromexico
+  AR: 'ARG', // Aerolineas Argentinas
+  AV: 'AVA', // Avianca
+  BW: 'BWA', // Caribbean Airlines
+  CM: 'CMP', // Copa Airlines
+  G3: 'GLO', // GOL
+  H2: 'SKU', // Sky Airline
+  JA: 'JAT', // JetSMART
+  KX: 'CAY', // Cayman Airways
+  LA: 'LAN', // LATAM
+  P5: 'RPB', // Wingo
+  UP: 'BHS', // Bahamasair
+  VB: 'VIV', // Viva Aerobus
+  Y4: 'VOI', // Volaris
+};
+
+export type FlightLookupKind = 'callsign' | 'reg' | 'hex';
+
+export interface FlightLookupCandidate {
+  kind: FlightLookupKind;
+  value: string;
+}
+
+export interface FlightSearchPlan {
+  raw: string;
+  compact: string;
+  isLikelyFlight: boolean;
+  candidates: FlightLookupCandidate[];
+  translatedCallsign?: string;
+  searchAlias?: string;
+}
+
+export interface FlightLookupOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  resetBreakers?: boolean;
+  localEntities?: Iterable<FlightEntity>;
+  prevEntities?: Map<string, FlightEntity> | FlightEntity[];
+}
+
+export interface FlightSearchResult {
+  entities: FlightEntity[];
+  status: 'live' | 'not-found' | 'offline' | 'rate-limited' | 'error';
+  provider: string;
+  timestampMs: number;
+  checkedQueries: string[];
+  translatedCallsign?: string;
+  searchAlias?: string;
+  errorMsg?: string;
+  httpStatus?: number;
+}
+
+const US_TAIL_REGEX = /^N[1-9][0-9]{0,4}[A-Z]{0,2}$/;
+const HYPHEN_TAIL_REGEX = /^[A-Z0-9]{1,2}-[A-Z0-9]{3,5}$/;
+const HEX_WITH_DIGIT_REGEX = /^(?=[0-9A-F]{6}$)(?=.*\d)[0-9A-F]{6}$/;
+const IATA_FLIGHT_REGEX = /^([A-Z0-9]{2})[\s-]?(\d{1,4}[A-Z]?)$/;
+const GENERIC_CALLSIGN_REGEX = /^[A-Z]{2,5}\d[A-Z0-9]{0,4}$/;
+const COORD_LIKE_REGEX = /^[+-]?\d+(?:\.\d+)?\s*°?\s*[NSns]?\s*[,\s;]+\s*[+-]?\d+(?:\.\d+)?/;
+
+/**
+ * Parse a user search query (e.g. "DL2058", "DL 2058", "DAL2058", "N846DN", "ab967b",
+ * "hex:ab967b", "reg:G-XWBA") into ordered ADS-B lookup candidates with automatic
+ * IATA airline designator -> ICAO transponder callsign translation.
+ */
+export function resolveFlightSearchPlan(rawQuery: string): FlightSearchPlan {
+  const raw = typeof rawQuery === 'string' ? rawQuery.trim() : '';
+  if (!raw || raw.length < 2 || COORD_LIKE_REGEX.test(raw)) {
+    return { raw, compact: '', isLikelyFlight: false, candidates: [] };
+  }
+
+  const upper = raw.toUpperCase();
+  const candidates: FlightLookupCandidate[] = [];
+  const seen = new Set<string>();
+  const pushCandidate = (kind: FlightLookupKind, value: string) => {
+    const clean = kind === 'hex' ? value.toLowerCase() : value.toUpperCase();
+    const key = `${kind}:${clean}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      candidates.push({ kind, value: clean });
+    }
+  };
+
+  // Explicit prefixed overrides: hex:ab967b, icao:ab967b, reg:N846DN, tail:N846DN, flight:DL2058
+  const prefixMatch = upper.match(/^(HEX|ICAO|REG|TAIL|CALLSIGN|FLIGHT)\s*:\s*(.+)$/);
+  if (prefixMatch) {
+    const prefix = prefixMatch[1];
+    const body = prefixMatch[2].trim().replace(/\s+/g, '');
+    if (!body) {
+      return { raw, compact: '', isLikelyFlight: false, candidates: [] };
+    }
+    if (prefix === 'HEX' || prefix === 'ICAO') {
+      if (/^[0-9A-F]{4,6}$/.test(body)) {
+        pushCandidate('hex', body);
+      }
+      return { raw, compact: body, isLikelyFlight: candidates.length > 0, candidates };
+    }
+    if (prefix === 'REG' || prefix === 'TAIL') {
+      pushCandidate('reg', body);
+      return { raw, compact: body, isLikelyFlight: true, candidates };
+    }
+    // flight: / callsign: -> recurse cleanly without prefix
+    return resolveFlightSearchPlan(body);
+  }
+
+  // Plain multi-word phrases (other than "DL 2058" or "B6 123") are location queries, not flights
+  const spaceTokens = upper.split(/\s+/).filter(Boolean);
+  if (spaceTokens.length > 2) {
+    return { raw, compact: upper.replace(/\s+/g, ''), isLikelyFlight: false, candidates: [] };
+  }
+  if (
+    spaceTokens.length === 2 &&
+    !(/^[A-Z0-9]{2,4}$/.test(spaceTokens[0]) && /^\d{1,4}[A-Z]?$/.test(spaceTokens[1]))
+  ) {
+    return { raw, compact: upper.replace(/\s+/g, ''), isLikelyFlight: false, candidates: [] };
+  }
+
+  const compact = upper.replace(/[\s-]+/g, '');
+  let translatedCallsign: string | undefined;
+  let searchAlias: string | undefined;
+
+  // 1. Hyphenated international registration (e.g. G-XWBA, C-FABC, D-AIMA, VH-OQA)
+  if (HYPHEN_TAIL_REGEX.test(upper)) {
+    pushCandidate('reg', upper);
+    return { raw, compact, isLikelyFlight: true, candidates };
+  }
+
+  // 2. US N-number tail registration (e.g. N846DN, N12345)
+  if (US_TAIL_REGEX.test(compact) && spaceTokens.length === 1) {
+    pushCandidate('reg', compact);
+    pushCandidate('callsign', compact);
+    return { raw, compact, isLikelyFlight: true, candidates };
+  }
+
+  // 3. 2-char IATA airline + flight number (e.g. DL2058, DL 2058, B6123, 6E402)
+  const iataMatch = upper.match(IATA_FLIGHT_REGEX);
+  if (iataMatch) {
+    const iataCode = iataMatch[1];
+    const flightNum = iataMatch[2];
+    const icaoPrefix = IATA_TO_ICAO_AIRLINES[iataCode];
+    if (icaoPrefix) {
+      const strippedNum = flightNum.replace(/^0+(?=\d)/, '');
+      const primaryCallsign = `${icaoPrefix}${strippedNum}`;
+      translatedCallsign = primaryCallsign;
+      searchAlias = `${iataCode}${flightNum}`;
+      pushCandidate('callsign', primaryCallsign);
+      if (strippedNum !== flightNum) {
+        pushCandidate('callsign', `${icaoPrefix}${flightNum}`);
+      }
+      pushCandidate('callsign', `${iataCode}${flightNum}`);
+      if (HEX_WITH_DIGIT_REGEX.test(compact)) {
+        pushCandidate('hex', compact);
+      }
+      return {
+        raw,
+        compact,
+        isLikelyFlight: true,
+        candidates,
+        translatedCallsign,
+        searchAlias,
+      };
+    }
+  }
+
+  // 4. 6-character ICAO24 hex address containing at least one digit (e.g. ab967b, a1b2c3, ae1234)
+  // Checked before generic callsigns unless it has a standard 3-letter ICAO + 3-digit shape (e.g. AAL123)
+  if (
+    spaceTokens.length === 1 &&
+    HEX_WITH_DIGIT_REGEX.test(compact) &&
+    !/^[A-F]{3}\d{3}$/.test(compact)
+  ) {
+    pushCandidate('hex', compact);
+    if (GENERIC_CALLSIGN_REGEX.test(compact)) {
+      pushCandidate('callsign', compact);
+    }
+    return { raw, compact, isLikelyFlight: true, candidates };
+  }
+
+  // 5. 3-letter ICAO or military/civil callsign (e.g. DAL2058, UAL418, RCH842, SAM45, AF1)
+  if (GENERIC_CALLSIGN_REGEX.test(compact)) {
+    const icaoMatch = compact.match(/^([A-Z]{3})(\d{1,4}[A-Z]?)$/);
+    if (icaoMatch && icaoMatch[2].startsWith('0')) {
+      const stripped = `${icaoMatch[1]}${icaoMatch[2].replace(/^0+(?=\d)/, '')}`;
+      pushCandidate('callsign', compact);
+      pushCandidate('callsign', stripped);
+    } else {
+      pushCandidate('callsign', compact);
+    }
+    if (HEX_WITH_DIGIT_REGEX.test(compact)) {
+      pushCandidate('hex', compact);
+    }
+    return { raw, compact, isLikelyFlight: true, candidates };
+  }
+
+  // 6. Remaining 6-character ICAO24 hex addresses (e.g. pure digits + A-F like 400a1b)
+  if (spaceTokens.length === 1 && HEX_WITH_DIGIT_REGEX.test(compact)) {
+    pushCandidate('hex', compact);
+    return { raw, compact, isLikelyFlight: true, candidates };
+  }
+
+  return { raw, compact, isLikelyFlight: false, candidates: [] };
+}
+
+export function isLikelyFlightQuery(rawQuery: string): boolean {
+  return resolveFlightSearchPlan(rawQuery).isLikelyFlight;
+}
+
+/**
+ * Fast synchronous in-memory match against already-loaded live flights
+ * (matches callsign, translated ICAO callsign, registration, ICAO hex, or aircraft type).
+ */
+export function matchLoadedFlights(
+  rawQuery: string,
+  entities: Iterable<FlightEntity>,
+  limit = 8
+): FlightEntity[] {
+  const trimmed = rawQuery.trim();
+  if (trimmed.length < 2 || COORD_LIKE_REGEX.test(trimmed)) return [];
+
+  const plan = resolveFlightSearchPlan(trimmed);
+  const compactUpper = trimmed.toUpperCase().replace(/[\s-]+/g, '');
+  const compactLower = compactUpper.toLowerCase();
+  const translated = plan.translatedCallsign?.toUpperCase();
+
+  const scored: Array<{ entity: FlightEntity; score: number }> = [];
+  for (const entity of entities) {
+    if (entity.category !== 'flight' && entity.category !== 'military') continue;
+    const call = entity.callsign.toUpperCase().replace(/[\s-]+/g, '');
+    const reg = (entity.registration ?? '').toUpperCase().replace(/[\s-]+/g, '');
+    const hex = entity.icaoHex.toLowerCase();
+
+    let score = 0;
+    if (translated && call === translated) {
+      score = 120;
+    } else if (call === compactUpper || reg === compactUpper || hex === compactLower) {
+      score = 110;
+    } else if (translated && call.startsWith(translated)) {
+      score = 95;
+    } else if (call.startsWith(compactUpper) || reg.startsWith(compactUpper)) {
+      score = 85;
+    } else if (hex.startsWith(compactLower) && compactLower.length >= 4) {
+      score = 75;
+    } else if (
+      compactUpper.length >= 3 &&
+      (call.includes(compactUpper) || reg.includes(compactUpper))
+    ) {
+      score = 55;
+    }
+
+    if (score > 0) {
+      scored.push({ entity, score });
+    }
+  }
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return a.entity.topocentric.groundDistKm - b.entity.topocentric.groundDistKm;
+  });
+
+  return scored.slice(0, limit).map((s) => s.entity);
+}
+
+interface LookupEndpointSpec {
+  breakerKey: string;
+  providerLabel: string;
+  url: string;
+  isViteProxy?: boolean;
+  isRelay?: boolean;
+  strictAcOnly?: boolean;
+}
+
+function buildLookupEndpoints(
+  candidate: FlightLookupCandidate,
+  cacheBucket: number
+): LookupEndpointSpec[] {
+  const encoded = encodeURIComponent(candidate.value);
+  const fiPath =
+    candidate.kind === 'callsign'
+      ? `api/v2/callsign/${encoded}`
+      : candidate.kind === 'reg'
+        ? `api/v2/registration/${encoded}`
+        : `api/v2/icao/${encoded}`;
+  const lolPath =
+    candidate.kind === 'callsign'
+      ? `v2/callsign/${encoded}`
+      : candidate.kind === 'reg'
+        ? `v2/reg/${encoded}`
+        : `v2/hex/${encoded}`;
+
+  const endpoints: LookupEndpointSpec[] = [];
+  if (isLocalDevOrLanRuntime() && !lookupViteProxyUnavailable) {
+    endpoints.push(
+      {
+        breakerKey: 'lookup-proxy-adsb-fi',
+        providerLabel: 'vite-proxy:adsb.fi',
+        url: `/api-proxy/adsb-fi/${fiPath}`,
+        isViteProxy: true,
+      },
+      {
+        breakerKey: 'lookup-proxy-adsb-lol',
+        providerLabel: 'vite-proxy:adsb.lol',
+        url: `/api-proxy/adsb-lol/${lolPath}`,
+        isViteProxy: true,
+      },
+      {
+        breakerKey: 'lookup-proxy-airplanes-live',
+        providerLabel: 'vite-proxy:airplanes.live',
+        url: `/api-proxy/airplanes-live/${lolPath}`,
+        isViteProxy: true,
+      }
+    );
+  }
+
+  endpoints.push(
+    {
+      breakerKey: 'lookup-relay-adsb-fi',
+      providerLabel: 'cors-relay:adsb.fi',
+      url: `https://r.jina.ai/https://opendata.adsb.fi/${fiPath}?_=${cacheBucket}`,
+      isRelay: true,
+      strictAcOnly: false,
+    },
+    {
+      breakerKey: 'lookup-relay-adsb-lol',
+      providerLabel: 'cors-relay:adsb.lol',
+      url: `https://r.jina.ai/https://api.adsb.lol/${lolPath}?_=${cacheBucket}`,
+      isRelay: true,
+      strictAcOnly: true,
+    },
+    {
+      breakerKey: 'lookup-direct-adsb-lol',
+      providerLabel: 'adsb.lol',
+      url: `https://api.adsb.lol/${lolPath}`,
+    },
+    {
+      breakerKey: 'lookup-direct-adsb-fi',
+      providerLabel: 'adsb.fi',
+      url: `https://opendata.adsb.fi/${fiPath}`,
+    }
+  );
+
+  return endpoints;
+}
+
+function normalizeLookupAdsbxList(
+  rawList: unknown[],
+  observer: ObserverLocation,
+  prevMap: Map<string, FlightEntity>,
+  nowMs: number
+): FlightEntity[] {
+  const results: FlightEntity[] = [];
+  const seenHexes = new Set<string>();
+
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const rawItem = item as RawAdsbxAircraft;
+    const seenPos = asFiniteNumber(rawItem.seen_pos);
+    if (seenPos !== undefined && seenPos > 180) {
+      continue;
+    }
+
+    const rawHex = asCleanString(rawItem.hex)?.toLowerCase() ?? '';
+    const prevFlight = prevMap.get(`flight:${rawHex}`);
+    const entity = normalizeAdsbxAircraft(rawItem, observer, prevFlight, nowMs, 'lookup');
+    if (!entity) continue;
+    if (seenHexes.has(entity.icaoHex)) continue;
+    seenHexes.add(entity.icaoHex);
+    results.push(entity);
+  }
+
+  return results;
+}
+
+interface CandidateFetchOutcome {
+  ok: boolean;
+  entities: FlightEntity[];
+  provider?: string;
+  timestampMs: number;
+  errors: string[];
+  saw429: boolean;
+  lastHttpStatus?: number;
+}
+
+async function fetchLookupCandidateCascade(
+  candidate: FlightLookupCandidate,
+  observer: ObserverLocation,
+  prevMap: Map<string, FlightEntity>,
+  options: {
+    timeoutMs: number;
+    relayTimeoutMs: number;
+    cacheBucket: number;
+    signal?: AbortSignal;
+  }
+): Promise<CandidateFetchOutcome> {
+  const endpoints = buildLookupEndpoints(candidate, options.cacheBucket);
+  const errors: string[] = [];
+  let saw429 = false;
+  let lastHttpStatus: number | undefined;
+  let relayFiRateLimited = false;
+
+  for (const ep of endpoints) {
+    if (ep.isViteProxy && lookupViteProxyUnavailable) {
+      continue;
+    }
+    if (ep.breakerKey === 'lookup-relay-adsb-lol' && relayFiRateLimited) {
+      continue;
+    }
+    if (!flightLookupCircuitBreaker.canExecute(ep.breakerKey)) {
+      const lastErr = flightLookupCircuitBreaker.getLastError(ep.breakerKey);
+      if (lastErr instanceof HttpError) {
+        lastHttpStatus = lastErr.status;
+        if (lastErr.status === 429) saw429 = true;
+        errors.push(`${ep.providerLabel}: circuit open (HTTP ${lastErr.status})`);
+      } else {
+        errors.push(`${ep.providerLabel}: circuit open`);
+      }
+      continue;
+    }
+
+    try {
+      const rawList = await fetchAdsbxRawList(
+        flightLookupCircuitBreaker,
+        ep.breakerKey,
+        ep.providerLabel,
+        ep.url,
+        {
+          strictAcOnly: ep.strictAcOnly,
+          isRelay: ep.isRelay,
+          isViteProxy: ep.isViteProxy,
+          endpointTimeoutMs: ep.isRelay ? options.relayTimeoutMs : options.timeoutMs,
+          signal: options.signal,
+        }
+      );
+
+      const nowMs = Date.now();
+      const entities = normalizeLookupAdsbxList(rawList, observer, prevMap, nowMs);
+      return {
+        ok: true,
+        entities,
+        provider: ep.providerLabel,
+        timestampMs: nowMs,
+        errors,
+        saw429,
+        lastHttpStatus,
+      };
+    } catch (err) {
+      if (options.signal?.aborted) {
+        throw err;
+      }
+      if (
+        ep.isViteProxy &&
+        (err instanceof StaticProxyUnavailableError ||
+          (err instanceof HttpError && (err.status === 404 || err.status === 405)))
+      ) {
+        if (err instanceof StaticProxyUnavailableError || ep.url.startsWith('/api-proxy/adsb-fi/')) {
+          lookupViteProxyUnavailable = true;
+        }
+        flightLookupCircuitBreaker.reset(ep.breakerKey);
+        continue;
+      }
+      if (err instanceof HttpError) {
+        lastHttpStatus = err.status;
+        if (err.status === 429) {
+          saw429 = true;
+          if (ep.breakerKey === 'lookup-relay-adsb-fi') {
+            relayFiRateLimited = true;
+          }
+        }
+      }
+      errors.push(`${ep.providerLabel}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  return {
+    ok: false,
+    entities: [],
+    timestampMs: 0,
+    errors,
+    saw429,
+    lastHttpStatus,
+  };
+}
+
+/**
+ * Search for any live aircraft worldwide by IATA flight number (e.g. "DL2058"),
+ * ICAO callsign ("DAL2058"), registration ("N846DN"), or ICAO24 hex ("ab967b").
+ * Automatically translates IATA flight numbers to ICAO transponder callsigns and
+ * supports both local Vite proxies and GitHub Pages CORS relays.
+ */
+export async function searchFlightsGlobal(
+  query: string,
+  observer: ObserverLocation,
+  options: FlightLookupOptions = {}
+): Promise<FlightSearchResult> {
+  const plan = resolveFlightSearchPlan(query);
+  const prevMap = toPrevMap(options.prevEntities);
+  const localMatches = options.localEntities
+    ? matchLoadedFlights(query, options.localEntities)
+    : [];
+
+  if (options.resetBreakers) {
+    flightLookupCircuitBreaker.reset();
+    lookupViteProxyUnavailable = false;
+  }
+
+  if (!plan.isLikelyFlight || plan.candidates.length === 0) {
+    return {
+      entities: localMatches,
+      status: localMatches.length > 0 ? 'live' : 'not-found',
+      provider: localMatches.length > 0 ? 'local-registry' : 'flight-lookup',
+      timestampMs: localMatches.length > 0 ? Date.now() : 0,
+      checkedQueries: [],
+      translatedCallsign: plan.translatedCallsign,
+      searchAlias: plan.searchAlias,
+    };
+  }
+
+  const timeoutMs = options.timeoutMs ?? resolveAdaptiveTimeoutMs(DEFAULT_ADSB_TIMEOUT_MS);
+  const relayTimeoutMs = options.timeoutMs ?? resolveAdaptiveTimeoutMs(RELAY_ADSB_TIMEOUT_MS);
+  const cacheBucket = Date.now();
+
+  const mergedByHex = new Map<string, FlightEntity>();
+  const checkedQueries: string[] = [];
+  const allErrors: string[] = [];
+  let anyProviderOk = false;
+  let lastProvider = 'adsb-lookup';
+  let saw429 = false;
+  let lastHttpStatus: number | undefined;
+  let latestTs = 0;
+
+  for (const candidate of plan.candidates) {
+    checkedQueries.push(candidate.value);
+    const outcome = await fetchLookupCandidateCascade(candidate, observer, prevMap, {
+      timeoutMs,
+      relayTimeoutMs,
+      cacheBucket,
+      signal: options.signal,
+    });
+
+    if (outcome.errors.length > 0) {
+      allErrors.push(...outcome.errors);
+    }
+    if (outcome.saw429) saw429 = true;
+    if (outcome.lastHttpStatus !== undefined) lastHttpStatus = outcome.lastHttpStatus;
+
+    if (outcome.ok) {
+      anyProviderOk = true;
+      if (outcome.provider) lastProvider = outcome.provider;
+      latestTs = Math.max(latestTs, outcome.timestampMs);
+      for (const entity of outcome.entities) {
+        if (!mergedByHex.has(entity.icaoHex)) {
+          mergedByHex.set(entity.icaoHex, entity);
+        }
+      }
+      if (mergedByHex.size > 0) {
+        break;
+      }
+    }
+  }
+
+  // Include any matching already-loaded flights not returned by remote lookup
+  for (const localFlight of localMatches) {
+    if (!mergedByHex.has(localFlight.icaoHex)) {
+      mergedByHex.set(localFlight.icaoHex, localFlight);
+    }
+  }
+
+  const entities = Array.from(mergedByHex.values());
+  if (entities.length > 0) {
+    return {
+      entities,
+      status: 'live',
+      provider: anyProviderOk ? lastProvider : 'local-registry',
+      timestampMs: latestTs || Date.now(),
+      checkedQueries,
+      translatedCallsign: plan.translatedCallsign,
+      searchAlias: plan.searchAlias,
+    };
+  }
+
+  if (anyProviderOk) {
+    return {
+      entities: [],
+      status: 'not-found',
+      provider: lastProvider,
+      timestampMs: latestTs || Date.now(),
+      checkedQueries,
+      translatedCallsign: plan.translatedCallsign,
+      searchAlias: plan.searchAlias,
+    };
+  }
+
+  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  return {
+    entities: [],
+    status: isOffline ? 'offline' : saw429 ? 'rate-limited' : 'error',
+    provider: lastProvider,
+    timestampMs: 0,
+    checkedQueries,
+    translatedCallsign: plan.translatedCallsign,
+    searchAlias: plan.searchAlias,
+    httpStatus: saw429 ? 429 : lastHttpStatus,
+    errorMsg: allErrors.length > 0 ? allErrors.join(' | ') : undefined,
+  };
+}
+
+/**
+ * Poll a single actively tracked flight globally by ICAO24 hex (with callsign fallback),
+ * preserving its trail history regardless of distance from the observer or ground state.
+ */
+export async function fetchTrackedFlightLive(
+  icaoHex: string,
+  callsign: string | undefined,
+  observer: ObserverLocation,
+  prevEntity?: FlightEntity,
+  options: FlightLookupOptions = {}
+): Promise<FlightSearchResult> {
+  const cleanHex = icaoHex.trim().replace(/^~/, '').toLowerCase();
+  const prevMap = prevEntity ? new Map<string, FlightEntity>([[prevEntity.id, prevEntity]]) : new Map();
+
+  if (options.resetBreakers) {
+    flightLookupCircuitBreaker.reset();
+    lookupViteProxyUnavailable = false;
+  }
+
+  const candidates: FlightLookupCandidate[] = [];
+  if (/^[0-9a-f]{4,8}$/.test(cleanHex)) {
+    candidates.push({ kind: 'hex', value: cleanHex });
+  }
+  const cleanCall = callsign?.trim().toUpperCase();
+  if (cleanCall) {
+    candidates.push({ kind: 'callsign', value: cleanCall });
+  }
+
+  if (candidates.length === 0) {
+    return {
+      entities: [],
+      status: 'not-found',
+      provider: 'flight-lookup',
+      timestampMs: 0,
+      checkedQueries: [],
+    };
+  }
+
+  const timeoutMs = options.timeoutMs ?? resolveAdaptiveTimeoutMs(DEFAULT_ADSB_TIMEOUT_MS);
+  const relayTimeoutMs = options.timeoutMs ?? resolveAdaptiveTimeoutMs(RELAY_ADSB_TIMEOUT_MS);
+  const cacheBucket = Date.now();
+
+  const checkedQueries: string[] = [];
+  const allErrors: string[] = [];
+  let anyProviderOk = false;
+  let lastProvider = 'adsb-lookup';
+  let saw429 = false;
+  let lastHttpStatus: number | undefined;
+  let latestTs = 0;
+
+  for (const candidate of candidates) {
+    checkedQueries.push(candidate.value);
+    const outcome = await fetchLookupCandidateCascade(candidate, observer, prevMap, {
+      timeoutMs,
+      relayTimeoutMs,
+      cacheBucket,
+      signal: options.signal,
+    });
+
+    if (outcome.errors.length > 0) allErrors.push(...outcome.errors);
+    if (outcome.saw429) saw429 = true;
+    if (outcome.lastHttpStatus !== undefined) lastHttpStatus = outcome.lastHttpStatus;
+
+    if (outcome.ok) {
+      anyProviderOk = true;
+      if (outcome.provider) lastProvider = outcome.provider;
+      latestTs = Math.max(latestTs, outcome.timestampMs);
+      if (outcome.entities.length > 0) {
+        return {
+          entities: outcome.entities,
+          status: 'live',
+          provider: lastProvider,
+          timestampMs: latestTs,
+          checkedQueries,
+        };
+      }
+    }
+  }
+
+  if (anyProviderOk) {
+    return {
+      entities: [],
+      status: 'not-found',
+      provider: lastProvider,
+      timestampMs: latestTs || Date.now(),
+      checkedQueries,
+    };
+  }
+
+  const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  return {
+    entities: [],
+    status: isOffline ? 'offline' : saw429 ? 'rate-limited' : 'error',
+    provider: lastProvider,
+    timestampMs: 0,
+    checkedQueries,
+    httpStatus: saw429 ? 429 : lastHttpStatus,
+    errorMsg: allErrors.length > 0 ? allErrors.join(' | ') : undefined,
   };
 }

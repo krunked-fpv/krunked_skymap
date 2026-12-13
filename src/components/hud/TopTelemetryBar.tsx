@@ -4,6 +4,7 @@ import {
   Crosshair,
   Download,
   MapPin,
+  Plane,
   Radar,
   Radio,
   RefreshCw,
@@ -181,6 +182,9 @@ export function TopTelemetryBar({
   const sweepEnabled = useSkyStore((s) => s.sweepEnabled);
   const setSweepEnabled = useSkyStore((s) => s.setSweepEnabled);
   const setCommandPaletteOpen = useSkyStore((s) => s.setCommandPaletteOpen);
+  const trackedFlight = useSkyStore((s) => s.trackedFlight);
+  const focusTrackedFlight = useSkyStore((s) => s.focusTrackedFlight);
+  const stopTrackingFlight = useSkyStore((s) => s.stopTrackingFlight);
   const diagnosticsOpen = useSkyStore((s) => s.diagnosticsOpen);
   const setDiagnosticsOpen = useSkyStore((s) => s.setDiagnosticsOpen);
   const settingsOpen = useSkyStore((s) => s.settingsOpen);
@@ -336,6 +340,68 @@ export function TopTelemetryBar({
             aria-label="Center on my current geographic location"
           >
             <Crosshair size={13} aria-hidden="true" />
+          </button>
+        )}
+
+        {trackedFlight ? (
+          <div
+            className={`topbar-tracked-pill${
+              trackedFlight.status === 'signal-lost' ? ' is-lost' : ''
+            }`}
+            data-testid="topbar-tracked-flight"
+            role="group"
+            aria-label={`Tracking flight ${trackedFlight.searchAlias || trackedFlight.callsign}`}
+          >
+            <button
+              type="button"
+              className="topbar-tracked-pill__focus"
+              data-testid="topbar-tracked-flight-focus"
+              onClick={focusTrackedFlight}
+              title={`Center & follow ${
+                trackedFlight.searchAlias
+                  ? `${trackedFlight.searchAlias} (${trackedFlight.callsign})`
+                  : trackedFlight.callsign
+              }`}
+            >
+              <span className="topbar-tracked-pill__dot" aria-hidden="true" />
+              <Plane size={12} aria-hidden="true" style={{ flexShrink: 0 }} />
+              <span className="topbar-tracked-pill__label tabular">
+                {trackedFlight.searchAlias
+                  ? `${trackedFlight.searchAlias} · ${trackedFlight.callsign}`
+                  : trackedFlight.callsign}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="topbar-tracked-pill__search"
+              onClick={() => setCommandPaletteOpen(true)}
+              title="Search another flight (⌘K or /)"
+              aria-label="Search another flight"
+            >
+              <Search size={11} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="topbar-tracked-pill__stop"
+              data-testid="topbar-tracked-flight-stop"
+              onClick={stopTrackingFlight}
+              title="Stop tracking this flight"
+              aria-label="Stop tracking flight"
+            >
+              <X size={11} aria-hidden="true" />
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            className="topbar-action-btn topbar-flight-search-btn"
+            data-testid="topbar-flight-search-btn"
+            onClick={() => setCommandPaletteOpen(true)}
+            title="Search and track any live flight worldwide (e.g. DL2058, DAL2058, N846DN) — Press ⌘K or /"
+            aria-label="Search and track a flight"
+          >
+            <Search size={12} color="#22D3EE" aria-hidden="true" />
+            <span className="topbar-flight-search-btn__text">FLIGHT</span>
           </button>
         )}
       </div>
@@ -771,7 +837,7 @@ export function TopTelemetryBar({
             </div>
 
             <div className="settings-group">
-              <span className="settings-group__label">Observer Station Search</span>
+              <span className="settings-group__label">Flight &amp; Location Search</span>
               <button
                 type="button"
                 className="topbar-action-btn"
@@ -783,7 +849,7 @@ export function TopTelemetryBar({
               >
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                   <Search size={12} color="#22D3EE" aria-hidden="true" />
-                  <span>Location Command Palette</span>
+                  <span>Flight &amp; Location Palette</span>
                 </span>
                 <kbd className="topbar-keycap">⌘K</kbd>
               </button>
